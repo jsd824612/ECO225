@@ -66,12 +66,19 @@ def load_acs_data(filepath):
     Load ACS health insurance data.
     Extract 5-digit FIPS from GEO_ID (format: 0500000US{FIPS}).
     Skip the second row which contains column descriptions.
+    Note: ACS CSV has trailing comma on each row, creating an empty 'Unnamed: 44' column.
     """
     print("Loading ACS data...")
     df = pd.read_csv(filepath, dtype={'GEO_ID': str})
     
     # Skip the header description row (first data row after column names)
     df = df.iloc[1:].reset_index(drop=True)
+    
+    # Drop any 'Unnamed' columns (caused by trailing comma in CSV)
+    unnamed_cols = [col for col in df.columns if 'Unnamed' in str(col)]
+    if unnamed_cols:
+        df = df.drop(columns=unnamed_cols)
+        print(f"  Dropped {len(unnamed_cols)} empty column(s): {unnamed_cols}")
     
     # Extract 5-digit FIPS from GEO_ID
     # GEO_ID format: "0500000US01001" -> extract last 5 characters
