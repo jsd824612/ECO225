@@ -3,136 +3,242 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 
+# =========================
+# Paths
+# =========================
 DATA_PATH = "/Users/tianyu/Desktop/eco225-project-jsd824612/Data_merged/merged_county_data.csv"
-OUT_DIR = "/Users/tianyu/Desktop/eco225-project-jsd824612/Figures"
+OUT_DIR   = "/Users/tianyu/Desktop/eco225-project-jsd824612/Figures"
 os.makedirs(OUT_DIR, exist_ok=True)
 
+# =========================
+# Helpers
+# =========================
 def winsorize(s, p=0.01):
-    return s.clip(s.quantile(p), s.quantile(1 - p))
+    s = pd.to_numeric(s, errors="coerce")
+    lo, hi = s.quantile(p), s.quantile(1 - p)
+    return s.clip(lo, hi)
 
 def clean_axes(ax):
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
 
-df = pd.read_csv(DATA_PATH, dtype={'FIPS': str})
+def add_trendline(ax, x, y, color="red", lw=2.8, ls="--"):
+    """
+    Fit OLS internally but only draw the fitted line.
+    DO NOT display equation.
+    """
+    x = np.asarray(x)
+    y = np.asarray(y)
+    m = np.isfinite(x) & np.isfinite(y)
+    x, y = x[m], y[m]
+    if len(x) < 10:
+        return
+    b, a = np.polyfit(x, y, 1)  # y = b*x + a
+    xgrid = np.linspace(x.min(), x.max(), 250)
+    yhat  = b * xgrid + a
+    ax.plot(xgrid, yhat, color=color, linewidth=lw, linestyle=ls)
 
-for col in ['PPP_TotalAmount', 'PPP_JobsRetained', 'PPP_LoanCount', 'emp',
-            'C27004_006E', 'C27004_008E', 'C27004_016E', 'C27004_018E']:
-    if col in df.columns:
-        df[col] = pd.to_numeric(df[col], errors='coerce')
+# =========================
+# Load
+# =========================
+df = pd.read_csv(DATA_PATH, dtype={"FIPS": str})
 
-df['pop_19_64'] = df['C27004_006E'] + df['C27004_016E']
-df['no_esi_19_64'] = df['C27004_008E'] + df['C27004_018E']
-df['no_esi_rate'] = df['no_esi_19_64'] / df['pop_19_64']
+# Convert everything except id/name to numeric (fix "BDS as strings" issue)
+id_cols = {"FIPS", "county_name"}
+for c in df.columns:
+    if c not in id_cols:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
 
-df = df.dropna(subset=['PPP_TotalAmount', 'PPP_JobsRetained', 'pop_19_64', 'no_esi_rate'])
-df = df[df['pop_19_64'] > 0].copy()
+# =========================
+# Build working-age pop
+# =========================
+need_workingage = ["male_19to64_total", "female_19to64_total"]
+missing = [c for c in need_workingage if c not in df.columns]
+if missing:
+    raise KeyError(f"Missing required columns for working-age pop: {missing}")
 
-df['X'] = df['PPP_TotalAmount'] / df['pop_19_64']
-df['Z'] = df['PPP_JobsRetained'] / df['pop_19_64'] * 1000
-df['Y'] = df['no_esi_rate']
+df["workingage_pop"] = df["male_19to64_total"] + df["female_19to64_total"]
 
-df['X_w'] = winsorize(df['X'])
-df['Z_w'] = winsorize(df['Z'])
-df['Y_w'] = winsorize(df['Y'])
-df['X_quintile'] = pd.qcut(df['X'], 5, labels=['Q1\n(Low)', 'Q2', 'Q3', 'Q4', 'Q5\n(High)'])
+# =========================
+# Y: PPP jobs retained per 1,000 working-age
+# =========================
+if "PPP_JobsRetained" not in df.columns:
+    raise KeyError("Missing PPP_JobsRetained in merged file")
 
-# Plot 1: X to Y
-x, y = df['X_w'].to_numpy(), df['Y_w'].to_numpy()
-b1, b0 = np.polyfit(x, y, 1)
-corr_xy = np.corrcoef(x, y)[0, 1]
-c = np.log(df['pop_19_64'].to_numpy())
+df["Y_jobs_per_1k_workingage"] = (df["PPP_JobsRetained"] / df["workingage_pop"]) * 1000
 
+# =========================
+# X1: ESI working-age coverage rate (formal employment proxy)
+# =========================
+need_esi = ["male_19to64_with_esi", "female_19to64_with_esi"]
+missing = [c for c in need_esi if c not in df.columns]
+if missing:
+    raise KeyError(f"Missing required ESI columns: {missing}")
+
+df["x_esi_workingage_rate"] = (
+    (df["male_19to64_with_esi"] + df["female_19to64_with_esi"]) / df["workingage_pop"]
+)
+
+# =========================
+# X2 (你要的企业规模 proxy): log(emp/estabs)
+# =========================
+need_bds = ["emp", "estabs"]
+missing = [c for c in need_bds if c not in df.columns]
+if missing:
+    raise KeyError(f"Missing required BDS columns: {missing}")
+
+df["x_emp_per_estab"] = df["emp"] / df["estabs"]
+df["x_log_emp_per_estab"] = np.log(df["x_emp_per_estab"])
+
+# =========================
+# Keep a list of 5 X candidates for writeup (same Z mechanism: firm formality/scale)
+# (你写作可以说：这些都是“企业更正规/规模更大”的 proxy)
+# =========================
+# 1) ESI coverage rate
+# 2) log(emp/estab)  <-- 你选来做 X2
+# 3) PPP avg loan size
+# 4) PPP loans per establishment
+# 5) PPP funding per working-age person
+df["x_avg_loan_size"]       = df["PPP_TotalAmount"] / df["PPP_LoanCount"]
+df["x_loans_per_estab"]     = df["PPP_LoanCount"] / df["estabs"]
+df["x_funding_per_workingage"] = df["PPP_TotalAmount"] / df["workingage_pop"]
+
+X_CANDIDATES = [
+    "x_esi_workingage_rate",
+    "x_log_emp_per_estab",
+    "x_avg_loan_size",
+    "x_loans_per_estab",
+    "x_funding_per_workingage",
+]
+
+# =========================
+# Choose X1, X2 for plots
+# =========================
+X1 = "x_esi_workingage_rate"
+X2 = "x_log_emp_per_estab"   # 企业规模（你要的）
+
+# =========================
+# Filter + winsorize for plotting
+# =========================
+use = df[["FIPS", "county_name", "workingage_pop", "Y_jobs_per_1k_workingage"] + X_CANDIDATES].copy()
+
+# validity
+use = use.dropna(subset=["Y_jobs_per_1k_workingage", X1, X2, "workingage_pop"])
+use = use[use["workingage_pop"] > 0].copy()
+
+# avoid nonsense values
+use = use[np.isfinite(use["Y_jobs_per_1k_workingage"]) & np.isfinite(use[X1]) & np.isfinite(use[X2])].copy()
+
+# winsorize (cleaner visuals)
+use["Y_w"]  = winsorize(use["Y_jobs_per_1k_workingage"], p=0.01)
+use["X1_w"] = winsorize(use[X1], p=0.01)
+use["X2_w"] = winsorize(use[X2], p=0.01)
+
+use = use.dropna(subset=["Y_w", "X1_w", "X2_w"]).copy()
+
+print(f"N used for plots = {len(use)}")
+print("X candidates (5) =", X_CANDIDATES)
+print("Chosen for visualization: X1 =", X1, "| X2 =", X2)
+
+# =========================
+# FIG 1 — Scatter Y vs X1 + red trendline
+# =========================
 fig, ax = plt.subplots(figsize=(9, 6))
-sc = ax.scatter(x, y, c=c, cmap='viridis', s=18, alpha=0.6)
-ax.plot(np.linspace(x.min(), x.max(), 100), 
-        b1 * np.linspace(x.min(), x.max(), 100) + b0, 
-        color='red', linewidth=2, linestyle='--')
-cb = fig.colorbar(sc, ax=ax)
-cb.set_label("log(working-age population)")
-ax.set_xlabel("PPP loan amount per working-age person ($) (X)")
-ax.set_ylabel("No employer-based coverage rate, ages 19-64 (Y)")
-ax.set_title(f"X to Y: PPP Funding vs No-ESI Rate (corr = {corr_xy:.3f})")
+ax.scatter(use["X1_w"], use["Y_w"], s=18, alpha=0.55, color="tab:blue")
+add_trendline(ax, use["X1_w"], use["Y_w"], color="red", lw=2.8, ls="--")
+ax.set_xlabel("ESI working-age coverage rate (19–64)")
+ax.set_ylabel("PPP jobs retained per 1,000 working-age")
+ax.set_title("Y vs X1: Formal employment proxy (ESI coverage)")
 clean_axes(ax)
 fig.tight_layout()
-fig.savefig(os.path.join(OUT_DIR, "01_scatter_X_to_Y.png"), dpi=200)
+fig.savefig(os.path.join(OUT_DIR, "01_scatter_Y_vs_X1.png"), dpi=220)
 plt.close(fig)
 
-# Plot 2: X to Z
-x_val, z_val = df['X_w'].to_numpy(), df['Z_w'].to_numpy()
-b1_xz, b0_xz = np.polyfit(x_val, z_val, 1)
-corr_xz = np.corrcoef(x_val, z_val)[0, 1]
-c_y = df['Y'].to_numpy()
-
+# =========================
+# FIG 2 — Scatter Y vs X2 + red trendline
+# =========================
 fig, ax = plt.subplots(figsize=(9, 6))
-sc = ax.scatter(x_val, z_val, c=c_y, cmap='RdYlGn_r', s=18, alpha=0.6)
-ax.plot(np.linspace(x_val.min(), x_val.max(), 100), 
-        b1_xz * np.linspace(x_val.min(), x_val.max(), 100) + b0_xz, 
-        color='black', linewidth=2, linestyle='--')
-cb = fig.colorbar(sc, ax=ax)
-cb.set_label("No-ESI rate (Y)")
-ax.set_xlabel("PPP loan amount per working-age person ($) (X)")
-ax.set_ylabel("PPP jobs retained per 1,000 working-age (Z)")
-ax.set_title(f"X to Z: PPP Funding vs Job Retention (corr = {corr_xz:.3f})")
+ax.scatter(use["X2_w"], use["Y_w"], s=18, alpha=0.55, color="tab:blue")
+add_trendline(ax, use["X2_w"], use["Y_w"], color="red", lw=2.8, ls="--")
+ax.set_xlabel("log(employment per establishment)")
+ax.set_ylabel("PPP jobs retained per 1,000 working-age")
+ax.set_title("Y vs X2: Firm size proxy (log emp/estabs)")
 clean_axes(ax)
 fig.tight_layout()
-fig.savefig(os.path.join(OUT_DIR, "02_scatter_X_to_Z.png"), dpi=200)
+fig.savefig(os.path.join(OUT_DIR, "02_scatter_Y_vs_X2.png"), dpi=220)
 plt.close(fig)
 
-# Plot 3: Z to Y
-z_plot, y_plot = df['Z_w'].to_numpy(), df['Y_w'].to_numpy()
-b1_zy, b0_zy = np.polyfit(z_plot, y_plot, 1)
-corr_zy = np.corrcoef(z_plot, y_plot)[0, 1]
-c_x = df['X'].to_numpy()
+# =========================
+# FIG 3 — Boxplot Y by X2 quintiles (style like your example)
+# =========================
+use_box = use[["Y_w", "X2_w"]].copy()
+use_box["X2_q"] = pd.qcut(use_box["X2_w"], 5, labels=["Q1", "Q2", "Q3", "Q4", "Q5"])
 
-fig, ax = plt.subplots(figsize=(9, 6))
-sc = ax.scatter(z_plot, y_plot, c=c_x, cmap='Blues', s=18, alpha=0.6)
-ax.plot(np.linspace(z_plot.min(), z_plot.max(), 100),
-        b1_zy * np.linspace(z_plot.min(), z_plot.max(), 100) + b0_zy,
-        color='red', linewidth=2, linestyle='--')
-cb = fig.colorbar(sc, ax=ax)
-cb.set_label("PPP funding per person ($) (X)")
-ax.set_xlabel("PPP jobs retained per 1,000 working-age (Z)")
-ax.set_ylabel("No employer-based coverage rate, ages 19-64 (Y)")
-ax.set_title(f"Z to Y: Job Retention vs No-ESI Rate (corr = {corr_zy:.3f})")
-clean_axes(ax)
-fig.tight_layout()
-fig.savefig(os.path.join(OUT_DIR, "03_scatter_Z_to_Y.png"), dpi=200)
-plt.close(fig)
+groups = [use_box.loc[use_box["X2_q"] == q, "Y_w"].to_numpy()
+          for q in ["Q1","Q2","Q3","Q4","Q5"]]
 
-# Plot 4: Boxplot Y by X
-groups = [df.loc[df['X_quintile'] == q, 'Y'].dropna().to_numpy()
-          for q in ['Q1\n(Low)', 'Q2', 'Q3', 'Q4', 'Q5\n(High)']]
+fig, ax = plt.subplots(figsize=(10, 7))
+bp = ax.boxplot(
+    groups,
+    tick_labels=["Q1", "Q2", "Q3", "Q4", "Q5"],
+    patch_artist=True,
+    showfliers=True,
+    medianprops=dict(color="orange", linewidth=2),
+    boxprops=dict(linewidth=1.5),
+    whiskerprops=dict(linewidth=1.5),
+    capprops=dict(linewidth=1.5),
+    flierprops=dict(marker="o", markerfacecolor="none", markeredgecolor="black",
+                    markersize=6, linestyle="none")
+)
 
-fig, ax = plt.subplots(figsize=(9, 5.5))
-bp = ax.boxplot(groups, tick_labels=['Q1\n(Low)', 'Q2', 'Q3', 'Q4', 'Q5\n(High)'], 
-                patch_artist=True)
-
-colors = ['#C44E52', '#AAAAAA', '#AAAAAA', '#AAAAAA', '#4C72B0']
-alphas = [0.8, 0.3, 0.3, 0.3, 0.8]
-for patch, color, alpha in zip(bp['boxes'], colors, alphas):
+# Dark ends, light middle
+colors = ["#1f77b4", "#cfe3f2", "#cfe3f2", "#cfe3f2", "#1f77b4"]
+alphas = [0.85, 0.35, 0.35, 0.35, 0.85]
+for patch, color, a in zip(bp["boxes"], colors, alphas):
     patch.set_facecolor(color)
-    patch.set_alpha(alpha)
+    patch.set_alpha(a)
 
-for median in bp['medians']:
-    median.set_color('#DD8452')
-    median.set_linewidth(2)
-
-means = [g.mean() for g in groups]
-ax.scatter(range(1, 6), means, color='black', marker='D', s=50, zorder=5, label='Mean')
-
-ax.set_xlabel("PPP Funding Quintile (X: Q1=Low $, Q5=High $)")
-ax.set_ylabel("No employer-based coverage rate, ages 19-64 (Y)")
-ax.set_title("Y by X Quintiles: No-ESI Rate by PPP Funding Level")
-ax.legend(loc='upper right')
+ax.set_title("Y by X2 quintiles (Firm size proxy)", fontsize=20, pad=15)
+ax.set_xlabel("X2 quintile: log(emp/estabs)", fontsize=14)
+ax.set_ylabel("Y: jobs retained per 1,000 working-age (winsorized)", fontsize=14)
 clean_axes(ax)
 fig.tight_layout()
-fig.savefig(os.path.join(OUT_DIR, "04_boxplot_Y_by_X.png"), dpi=200)
+fig.savefig(os.path.join(OUT_DIR, "03_box_Y_by_X2_quintile.png"), dpi=220)
 plt.close(fig)
 
-print(f"Data: {len(df)} counties")
-print(f"Plot 1: corr(X,Y) = {corr_xy:.3f}")
-print(f"Plot 2: corr(X,Z) = {corr_xz:.3f}")
-print(f"Plot 3: corr(Z,Y) = {corr_zy:.3f}")
-print(f"Plot 4: Q1={means[0]:.4f}, Q5={means[4]:.4f}, diff={means[0]-means[4]:.4f}")
-print(f"Saved to: {OUT_DIR}")
+# =========================
+# FIG 4 — Bar: Combination groups (High/Low X1 × High/Low X2)
+# =========================
+use_combo = use.copy()
+use_combo["X1_hi"] = (use_combo["X1_w"] >= use_combo["X1_w"].median()).astype(int)
+use_combo["X2_hi"] = (use_combo["X2_w"] >= use_combo["X2_w"].median()).astype(int)
+
+combo_map = {
+    (0, 0): "Low X1, Low X2",
+    (0, 1): "Low X1, High X2",
+    (1, 0): "High X1, Low X2",
+    (1, 1): "High X1, High X2",
+}
+use_combo["combo"] = [combo_map[(a,b)] for a,b in zip(use_combo["X1_hi"], use_combo["X2_hi"])]
+
+bar = (use_combo
+       .groupby("combo", observed=True)["Y_w"]
+       .mean()
+       .reindex(["Low X1, Low X2", "Low X1, High X2", "High X1, Low X2", "High X1, High X2"]))
+
+fig, ax = plt.subplots(figsize=(9, 5.8))
+ax.bar(bar.index, bar.values, color="tab:blue", alpha=0.75)
+ax.set_ylabel("Mean Y (jobs per 1,000 working-age)")
+ax.set_title("Combination groups: median split on X1 (ESI) and X2 (firm size)")
+ax.set_xticks(range(len(bar.index)))
+ax.set_xticklabels(bar.index, rotation=20, ha="right")
+clean_axes(ax)
+fig.tight_layout()
+fig.savefig(os.path.join(OUT_DIR, "04_bar_combo_X1_X2.png"), dpi=220)
+plt.close(fig)
+
+print("\nSaved 4 figures to:", OUT_DIR)
+print(" - 01_scatter_Y_vs_X1.png")
+print(" - 02_scatter_Y_vs_X2.png")
+print(" - 03_box_Y_by_X2_quintile.png")
+print(" - 04_bar_combo_X1_X2.png")
